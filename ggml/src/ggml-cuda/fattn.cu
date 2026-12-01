@@ -763,7 +763,10 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             ggml_cuda_flash_attn_ext_tile(ctx, dst);
             break;
         case BEST_FATTN_KERNEL_VEC:
-            ggml_cuda_flash_attn_ext_vec(ctx, dst);
+            // EXPERIMENT: one-token decode on a quantized cache with the MMA kernel (fattn-mma-q.cu) where it applies
+            if (!ggml_cuda_flash_attn_ext_mma_q(ctx, dst)) {
+                ggml_cuda_flash_attn_ext_vec(ctx, dst);
+            }
             break;
         case BEST_FATTN_KERNEL_MMA_F16:
             ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
