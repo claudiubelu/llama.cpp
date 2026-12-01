@@ -2076,7 +2076,18 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                         if (n_outputs) {
                             GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                             GGML_ASSERT((n_outputs_prev + n_outputs)*n_embd_out <= (int64_t) embd.size);
-                            ggml_backend_tensor_get_async(backend_embd, t_embd, embd_out, 0, n_outputs*n_embd_out*sizeof(float));
+                            // qwen4exp's n_embd_out is the hc-wide MTP residual
+                            // (n_embd*hc) while t_embd is the n_embd-wide mixer output; copy row by row
+                            const int64_t ne0 = t_embd->ne[0];
+                            if (ne0 == (int64_t) n_embd_out) {
+                                ggml_backend_tensor_get_async(backend_embd, t_embd, embd_out, 0, n_outputs*n_embd_out*sizeof(float));
+                            } else {
+                                GGML_ASSERT(ne0 < (int64_t) n_embd_out);
+                                for (int64_t i = 0; i < n_outputs; ++i) {
+                                    ggml_backend_tensor_get_async(backend_embd, t_embd, embd_out + i*n_embd_out,
+                                            i*t_embd->nb[1], ne0*sizeof(float));
+                                }
+                            }
                         }
                     } break;
                 case LLAMA_POOLING_TYPE_MEAN:
