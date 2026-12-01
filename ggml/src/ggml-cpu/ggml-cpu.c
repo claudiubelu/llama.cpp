@@ -1583,7 +1583,14 @@ static void ggml_compute_forward_mul_mat_id(
 
     // row groups
     const int n_ids = ids->ne[0]; // n_expert_used
-    const int n_as  = ne02;       // n_expert
+    // op_params[1] = G > 1: per-expert type groups in one call. src[0] and src[3 + G ..] hold the
+    // groups' weights, src[3 .. 3 + G) their lookup tables ([1, n_expert] I32: the expert's index in the group, -1
+    // outside); ids are the router's global ids, so the row lists, src1's conversion and the barriers are shared
+    const int n_groups = dst->op_params[1];
+    const int n_as  = n_groups > 1 ? (int) dst->src[3]->ne[1] : (int) ne02; // n_expert
+    for (int g = 1; g < n_groups; ++g) {
+        GGML_ASSERT(type_traits_cpu[dst->src[3 + n_groups + g - 1]->type].vec_dot_type == vec_dot_type);
+    }
 
     void * wdata_cur = params->wdata;
 
@@ -1647,11 +1654,20 @@ static void ggml_compute_forward_mul_mat_id(
         // initialize matrix_row_counts
         memset(matrix_row_counts, 0, n_as*sizeof(int64_t));
 
+        // op_params[0] = 1 (llama's per-expert type groups): negative ids are skipped, their rows zero
+        const bool skip_negative = dst->op_params[0] != 0;
+        if (skip_negative) {
+            memset(dst->data, 0, ggml_nbytes(dst));
+        }
+
         // group rows by src0 matrix
         for (int64_t iid1 = 0; iid1 < ids->ne[1]; ++iid1) {
             for (int id = 0; id < n_ids; ++id) {
                 const int32_t i02 = *(const int32_t *) ((const char *) ids->data + iid1*ids->nb[1] + id*ids->nb[0]);
 
+                if (skip_negative && i02 < 0) {
+                    continue;
+                }
                 assert(i02 >= 0 && i02 < n_as);
 
                 MMID_MATRIX_ROW(i02, matrix_row_counts[i02]) = (struct mmid_row_mapping) {id, iid1};
@@ -1675,12 +1691,24 @@ static void ggml_compute_forward_mul_mat_id(
             continue;
         }
 
+        // the group holding this expert, and its index there
+        const struct ggml_tensor * a = src0;
+        int64_t a_local = cur_a;
+        for (int g = 0; g < n_groups && n_groups > 1; ++g) {
+            const int32_t l = ((const int32_t *) dst->src[3 + g]->data)[cur_a];
+            if (l >= 0) {
+                a = g == 0 ? src0 : dst->src[3 + n_groups + g - 1];
+                a_local = l;
+                break;
+            }
+        }
+
         // tiled takes over if profitable for this expert (see tiled.h)
-        if (ggml_compute_forward_mul_mat_id_tiled(params, dst, cur_a, cne1, (const int32_t *) &MMID_MATRIX_ROW(cur_a, 0), tiled_scratch)) {
+        if (n_groups <= 1 && ggml_compute_forward_mul_mat_id_tiled(params, dst, cur_a, cne1, (const int32_t *) &MMID_MATRIX_ROW(cur_a, 0), tiled_scratch)) {
             continue;
         }
 
-        const char * src0_cur = (const char *) src0->data + cur_a * nb02;
+        const char * src0_cur = (const char *) a->data + a_local * a->nb[2];
         const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
 
@@ -1721,7 +1749,7 @@ static void ggml_compute_forward_mul_mat_id(
             const int64_t ir1_end = MIN(ir1_start + dr1, nr1);
 
             ggml_compute_forward_mul_mat_id_one_chunk(
-                dst, src0, src1, ids, cur_a,
+                dst, a, src1, ids, cur_a,
                 ir0_start, ir0_end, ir1_start, ir1_end,
                 src0_cur, matrix_rows, row_size, src1_cont, wdata
             );
@@ -2897,7 +2925,8 @@ struct ggml_cplan ggml_graph_plan(
                         const struct ggml_tensor * src1 = node->src[1];
                         const struct ggml_tensor * ids = node->src[2];
                         const enum ggml_type vec_dot_type = type_traits_cpu[src0->type].vec_dot_type;
-                        const int n_as = src0->ne[2];
+                        // multi-group call (op_params[1] = G > 1): rows listed per global expert id
+                        const int n_as = node->op_params[1] > 1 ? (int) node->src[3]->ne[1] : (int) src0->ne[2];
                         // src1
                         if (src1->type != vec_dot_type) {
                             cur += ggml_row_size(vec_dot_type, ggml_nelements(src1)) + sizeof(int64_t);

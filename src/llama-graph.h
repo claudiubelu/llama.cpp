@@ -13,6 +13,18 @@
 #include <functional>
 #include <map>
 
+// per-expert type groups of a MoE layer. A group tensor holds some of the
+// layer's experts at its own type; lut[g] ([1, n_expert] I32) maps a router id to the expert's index in group g, -1 for
+// experts outside it (mul_mat_id skips negative ids when flagged). Gate / up and down are grouped independently (an
+// expert's gate / up and down may have different types); an empty side uses the usual tensors.
+// paired: the file has no down tables, group k of gate / up and of down hold the same experts (one (gate / up, down)
+// type pair per group), so each group runs its whole FFN: gate + up + GLU (fused by CUDA) and down, then one add.
+struct llm_moe_groups {
+    std::vector<ggml_tensor *> gate, up, gu_lut;
+    std::vector<ggml_tensor *> down, down_lut;
+    bool paired = false;
+};
+
 struct ggml_cgraph;
 struct ggml_context;
 struct ggml_tensor;
@@ -1181,8 +1193,8 @@ struct llm_graph_context {
              ggml_tensor * down_exps_s = nullptr,
              ggml_tensor * selected_experts_in = nullptr,
              ggml_tensor * post_exp_norm = nullptr,
-                   float   post_exp_norm_eps = 1e-5f) const;
-
+                   float   post_exp_norm_eps = 1e-5f,
+    const llm_moe_groups * groups = nullptr) const;
     ggml_tensor * build_moe_ffn(
              ggml_tensor * cur,
              ggml_tensor * gate_inp,
@@ -1209,8 +1221,8 @@ struct llm_graph_context {
              ggml_tensor * down_exps_s = nullptr,
              ggml_tensor * selected_experts_in = nullptr,
              ggml_tensor * post_exp_norm = nullptr,
-                   float   post_exp_norm_eps = 1e-5f) const;
-
+                   float   post_exp_norm_eps = 1e-5f,
+    const llm_moe_groups * groups = nullptr) const;
     // the slots of the selected experts in the MoE cache, nullptr if the experts of the layer are not read from the cache
     ggml_tensor * build_moe_cache_slots(
              ggml_tensor * selected_experts,

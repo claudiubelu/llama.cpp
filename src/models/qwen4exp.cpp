@@ -202,16 +202,27 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
 
         // the converter pads the table; a model synthesised from metadata has no tensor to ask
         const std::string ple_name = tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight").str();
+        // rows may be stored zero-padded beyond ple_head_dim (160 -> 256, so the 256-block
+        // types fit); the gather keeps the first ple_head_dim columns
+        int64_t ple_width = hparams.ple_head_dim;
         if (const auto * ple_w = ml.get_weight(ple_name.c_str())) {
-            if (ple_w->tensor->ne[1] < ple_rows) {
+            if (ple_w->tensor->ne[0] < (int64_t) hparams.ple_head_dim) {
+                throw std::runtime_error(format("%s rows are %" PRId64 " wide, narrower than the PLE head (%u)",
+                                                ple_name.c_str(), ple_w->tensor->ne[0], hparams.ple_head_dim));
+            }
+            ple_width = ple_w->tensor->ne[0];
+            // packed: 8 consecutive rows stored as one row of 8 * ple_head_dim (1280 = 5 x 256,
+            // so every 256-block type fits without padding)
+            const int64_t pack = ple_width == 8 * (int64_t) hparams.ple_head_dim ? 8 : 1;
+            if (ple_w->tensor->ne[1] * pack < ple_rows) {
                 throw std::runtime_error(format("%s has %" PRId64 " rows, too few for the PLE head ranges (%" PRId64 ")",
-                                                ple_name.c_str(), ple_w->tensor->ne[1], ple_rows));
+                                                ple_name.c_str(), ple_w->tensor->ne[1] * pack, ple_rows));
             }
             ple_rows = ple_w->tensor->ne[1];
         }
 
         per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),
-                                           { hparams.ple_head_dim, ple_rows }, TENSOR_READ_LAZY);
+                                           { ple_width, ple_rows }, TENSOR_READ_LAZY);
     }
 
     auto load_block = [&](int il, int flags) {
@@ -273,8 +284,37 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
         }
 
         layer.ffn_gate_inp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", il), { n_embd, n_expert }, flags);
-        layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, flags);
-        create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, flags);
+        // per-expert type groups blk.N.ffn_{gate,up,down}_exps_g<k> with their lookup tables, else
+        // the usual 3D expert tensors (as in qwen35moe.cpp)
+        auto group_n = [&](llm_tensor t, int g) -> int64_t {
+            const ggml_tensor * m = ml.get_tensor_meta(tn(t, "weight", il, g).str().c_str());
+            return m ? m->ne[2] : 0;
+        };
+        auto & grp = layer.moe_groups;
+        for (int g = 0; group_n(LLM_TENSOR_FFN_DOWN_EXPS_G, g) > 0; ++g) {
+            const int64_t n_g = group_n(LLM_TENSOR_FFN_DOWN_EXPS_G, g);
+            const ggml_tensor * m = ml.get_tensor_meta(tn(LLM_TENSOR_FFN_DOWN_EXPS_G, "weight", il, g).str().c_str());
+            // the down groups may be zero-padded along the hidden (m->ne[0] >= n_ff_exp) for 256-weight block types
+            grp.down.push_back(create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS_G, "weight", il, g), { m->ne[0], n_embd, n_g }, flags));
+            grp.down_lut.push_back(create_tensor(tn(LLM_TENSOR_FFN_DOWN_LUT_G, il, g), { 1, n_expert }, flags | TENSOR_NOT_REQUIRED));
+        }
+        for (int g = 0; group_n(LLM_TENSOR_FFN_GATE_EXPS_G, g) > 0; ++g) {
+            const int64_t n_g = group_n(LLM_TENSOR_FFN_GATE_EXPS_G, g);
+            grp.gate.push_back(create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS_G, "weight", il, g), { n_embd, n_ff_exp, n_g }, flags));
+            grp.up.push_back(create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS_G, "weight", il, g), { n_embd, n_ff_exp, n_g }, flags));
+            grp.gu_lut.push_back(create_tensor(tn(LLM_TENSOR_FFN_GU_LUT_G, il, g), { 1, n_expert }, flags));
+        }
+        if (!grp.down.empty() && grp.down_lut[0] == nullptr) { // paired groups: the gate / up tables serve down too
+            GGML_ASSERT(grp.down.size() == grp.gate.size());
+            grp.down_lut = grp.gu_lut;
+            grp.paired   = true;
+        }
+        if (grp.down.empty()) {
+            layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, flags);
+        }
+        if (grp.gate.empty()) {
+            create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, flags);
+        }
 
         layer.ffn_gate_inp_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP_SHEXP, "weight", il), { n_embd }, flags);
         layer.ffn_gate_shexp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP,     "weight", il), { n_embd, n_ff_shexp }, flags);
@@ -1159,7 +1199,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
             nullptr, model.layers[il].ffn_gate_up_exps,
             model.layers[il].ffn_up_exps_s,
             model.layers[il].ffn_gate_exps_s,
-            model.layers[il].ffn_down_exps_s);
+            model.layers[il].ffn_down_exps_s,
+            nullptr, nullptr, 1e-5f, &model.layers[il].moe_groups); // per-expert type groups
     cb(moe_out, "ffn_moe_out", il);
 
     // shared experts, as in the Qwen3Next reference
@@ -1210,6 +1251,7 @@ public:
     }
 
     ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens]
+    ggml_tensor * sub  = nullptr;   // packed table: I32 [1, ple_n_heads * n_tokens], row % 8
 
     const llama_model & model;
 
@@ -1281,16 +1323,31 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         }
     }
 
+    // packed table: stored row = row / 8, slice = row % 8
+    std::vector<int32_t> stored;
+    const std::vector<int32_t> * gather = &idx;
+    if (sub) {
+        stored.resize(idx.size());
+        std::vector<int32_t> s(idx.size());
+        for (size_t k = 0; k < idx.size(); ++k) {
+            stored[k] = idx[k] / 8;
+            s[k]      = idx[k] % 8;
+        }
+        ggml_backend_tensor_set(sub, s.data(), 0, s.size()*sizeof(int32_t));
+        gather = &stored;
+    }
+
     {
         ggml_tensor * ple = model.per_layer_tok_embd;
 
         const bool prefetch = model.can_prefetch.count(ple);
         if (prefetch) {
-            llama_prefetch_rows(ple, idx.data(), idx.size());
+            llama_prefetch_rows(ple, gather->data(), gather->size());
         }
     }
 
-    ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
+    ggml_backend_tensor_set(rows, gather->data(), 0, gather->size()*ggml_element_size(rows));
+
 }
 
 // Read a conv history out of its own recurrent row and write the new tail back.
@@ -1359,10 +1416,24 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
     ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
     ggml_set_input(ple_inp->rows);
     ggml_tensor * rows = ple_inp->rows;
+    const int64_t hd = hparams.ple_head_dim;
+    ggml_tensor * sub = nullptr;
+    if (model.per_layer_tok_embd->ne[0] == 8 * hd) {
+        ple_inp->sub = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 1, n_heads * n_tokens);
+        ggml_set_input(ple_inp->sub);
+        sub = ple_inp->sub;
+    }
     res->add_input(std::move(ple_inp));
 
     // gather then flatten the heads: get_rows lays the head dimension out slowest, as the reference does
     ggml_tensor * emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, rows);
+    if (sub) {  // packed: [8 * hd, N] -> [hd, 8, N] -> the slice of each column (batched get_rows) -> [hd, N]
+        emb = ggml_reshape_3d(ctx0, emb, hd, 8, emb->ne[1]);
+        emb = ggml_get_rows(ctx0, emb, sub);
+        emb = ggml_reshape_2d(ctx0, emb, hd, emb->ne[2]);
+    } else if (emb->ne[0] > hd) {  // padded rows
+        emb = ggml_cont(ctx0, ggml_view_2d(ctx0, emb, hparams.ple_head_dim, emb->ne[1], emb->nb[1], 0));
+    }
     emb = ggml_reshape_2d(ctx0, emb, hparams.ple_head_dim * n_heads, n_tokens);
     cb(emb, "ple_embd", -1);
 

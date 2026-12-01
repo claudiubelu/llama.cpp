@@ -1235,9 +1235,30 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         // check overrides
         if (tensor_buft_overrides) {
             std::string tensor_name = tn.str();
+            // a type group's lookup table follows its experts (--n-cpu-moe / -ot match the experts'
+            // names), so offloaded layers run lookups and groups in one CPU split instead of a GPU round trip per group;
+            // an override naming the table itself wins
+            std::string match_name = tensor_name;
+            for (const auto & [lut, exps] : { std::pair<const char *, const char *>{ "ffn_gu_lut_g", "ffn_gate_exps_g" },
+                                              std::pair<const char *, const char *>{ "ffn_down_lut_g", "ffn_down_exps_g" } }) {
+                const size_t pos = match_name.find(lut);
+                if (pos != std::string::npos) {
+                    match_name.replace(pos, strlen(lut), exps);
+                    match_name += ".weight";
+                    break;
+                }
+            }
+            if (match_name != tensor_name) {
+                for (const auto * o = tensor_buft_overrides; o->pattern != nullptr; ++o) {
+                    if (std::regex_search(tensor_name, std::regex(o->pattern))) {
+                        match_name = tensor_name;
+                        break;
+                    }
+                }
+            }
             for (const auto * overrides = tensor_buft_overrides; overrides->pattern != nullptr; ++overrides) {
                 std::regex pattern(overrides->pattern);
-                if (std::regex_search(tensor_name, pattern)) {
+                if (std::regex_search(match_name, pattern)) {
                     if (overrides->buft == ggml_backend_cpu_buffer_type()) {
                         // when overriding to a CPU buffer, consider the extra buffer types
                         buft = select_weight_buft(hparams, t_meta, op, buft_list_cpu);
@@ -1265,6 +1286,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             if (!buft) {
                 throw std::runtime_error(format("failed to find a compatible buffer type for tensor %s", tn.str().c_str()));
             }
+        }
+
+        // type-group weights stay in plain CPU buffers: the multi-group mul_mat_id reads them with
+        // the generic kernels (repacking does not speed up CPU decode here, 20.50 vs 20.45 tok/s, 2026-10-31)
+        if (tn.str().find("_exps_g") != std::string::npos && strcmp(ggml_backend_buft_name(buft), "CPU_REPACK") == 0) {
+            buft = ggml_backend_cpu_buffer_type();
         }
 
         // avoid using a host buffer when using mmap

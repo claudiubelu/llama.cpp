@@ -93,8 +93,34 @@ void llama_model_qwen35moe::load_arch_tensors(llama_model_loader & ml) {
 
         // Routed experts
         layer.ffn_gate_inp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", il), { n_embd, n_expert }, flags);
-        layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, flags);
-        create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, flags);
+        // per-expert type groups blk.N.ffn_{gate,up,down}_exps_g<k> with their lookup tables, else
+        // the usual 3D expert tensors
+        auto group_n = [&](llm_tensor t, int g) -> int64_t {
+            const ggml_tensor * m = ml.get_tensor_meta(tn(t, "weight", il, g).str().c_str());
+            return m ? m->ne[2] : 0;
+        };
+        auto & grp = layer.moe_groups;
+        for (int g = 0; group_n(LLM_TENSOR_FFN_DOWN_EXPS_G, g) > 0; ++g) {
+            grp.down.push_back(create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS_G, "weight", il, g), { n_ff_exp, n_embd, group_n(LLM_TENSOR_FFN_DOWN_EXPS_G, g) }, flags));
+            grp.down_lut.push_back(create_tensor(tn(LLM_TENSOR_FFN_DOWN_LUT_G, il, g), { 1, n_expert }, flags | TENSOR_NOT_REQUIRED));
+        }
+        for (int g = 0; group_n(LLM_TENSOR_FFN_GATE_EXPS_G, g) > 0; ++g) {
+            const int64_t n_g = group_n(LLM_TENSOR_FFN_GATE_EXPS_G, g);
+            grp.gate.push_back(create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS_G, "weight", il, g), { n_embd, n_ff_exp, n_g }, flags));
+            grp.up.push_back(create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS_G, "weight", il, g), { n_embd, n_ff_exp, n_g }, flags));
+            grp.gu_lut.push_back(create_tensor(tn(LLM_TENSOR_FFN_GU_LUT_G, il, g), { 1, n_expert }, flags));
+        }
+        if (!grp.down.empty() && grp.down_lut[0] == nullptr) { // paired groups: the gate / up tables serve down too
+            GGML_ASSERT(grp.down.size() == grp.gate.size());
+            grp.down_lut = grp.gu_lut;
+            grp.paired   = true;
+        }
+        if (grp.down.empty()) {
+            layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, flags);
+        }
+        if (grp.gate.empty()) {
+            create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, flags);
+        }
 
         // Shared experts
         layer.ffn_gate_inp_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP_SHEXP, "weight", il), { n_embd }, flags);
@@ -507,7 +533,8 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, c
             nullptr, model.layers[il].ffn_gate_up_exps,
             model.layers[il].ffn_up_exps_s,
             model.layers[il].ffn_gate_exps_s,
-            model.layers[il].ffn_down_exps_s);
+            model.layers[il].ffn_down_exps_s,
+            nullptr, nullptr, 1e-5f, &model.layers[il].moe_groups); // per-expert type groups
     cb(moe_out, "ffn_moe_out", il);
 
     // Add shared experts if present - following Qwen3Next reference implementation

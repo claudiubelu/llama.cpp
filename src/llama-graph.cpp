@@ -19,6 +19,7 @@
 
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <sstream>
@@ -2108,7 +2109,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * down_exps_s,
          ggml_tensor * selected_experts_in,
          ggml_tensor * post_exp_norm,
-               float   post_exp_norm_eps) const {
+               float   post_exp_norm_eps,
+    const llm_moe_groups * groups) const {
     return build_moe_ffn(
         cur,
         gate_inp,  /* gate_inp_b  */ nullptr,
@@ -2131,7 +2133,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         down_exps_s,
         selected_experts_in,
         post_exp_norm,
-        post_exp_norm_eps
+        post_exp_norm_eps,
+        groups
     );
 }
 
@@ -2161,7 +2164,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * down_exps_s,
          ggml_tensor * selected_experts_in,
          ggml_tensor * post_exp_norm,
-               float   post_exp_norm_eps) const {
+               float   post_exp_norm_eps,
+    const llm_moe_groups * groups) const {
     const int64_t n_embd   = cur->ne[0];
     const int64_t n_tokens = cur->ne[1];
     const bool weight_before_ffn = arch == LLM_ARCH_LLAMA4; // for llama4, we apply the sigmoid-ed weights before the FFN
@@ -2271,6 +2275,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     cb(weights, "ffn_moe_weights", il);
 
 
+
     if (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT) {
         weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
         weights = ggml_soft_max(ctx0, weights); // [n_expert_used, n_tokens]
@@ -2306,6 +2311,46 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
+    // per-expert type groups. Each group's lookup table gives the selected experts' local ids, -1
+    // for experts outside the group; the mul_mat_id node is flagged (op_params[0] = 1) so the CPU / CUDA backends skip
+    // negative ids and leave their rows zero: no extra compute, no extra expert reads. Duplicate ids within a token
+    // (what clamping would create) break mul_mat_id's per-expert row lists (2026-10-31: wrong rows on CPU, illegal
+    // memory access in CUDA mmq).
+    const bool grouped_gu = groups != nullptr && !groups->gate.empty();
+    const bool grouped_dn = groups != nullptr && !groups->down.empty();
+    // the tables are shared by all tokens: look the selected ids up as one flat list
+    ggml_tensor * ids_flat = (grouped_gu || grouped_dn)
+        ? ggml_reshape_1d(ctx0, ggml_cont(ctx0, selected_experts), n_expert_used * n_tokens) : nullptr;
+    auto grouped_mm_id = [&](const std::vector<ggml_tensor *> & w, const std::vector<ggml_tensor *> & lut, ggml_tensor * x) {
+        ggml_tensor * acc = nullptr;
+        for (size_t g = 0; g < w.size(); ++g) {
+            ggml_tensor * ids_g = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, lut[g], ids_flat), n_expert_used, n_tokens);
+            cb(ids_g, "ffn_moe_grp_ids", il);
+            ggml_tensor * x_g = w[g]->ne[0] > x->ne[0] ? ggml_pad(ctx0, x, (int) (w[g]->ne[0] - x->ne[0]), 0, 0, 0) : x;
+            ggml_tensor * y = ggml_mul_mat_id(ctx0, w[g], x_g, ids_g); // [n_out, n_expert_used, n_tokens]
+            y->op_params[0] = 1;                                      // skip negative ids, their rows are zero
+            acc = acc == nullptr ? y : ggml_add(ctx0, acc, y);
+        }
+        return acc;
+    };
+
+    // down groups may be zero-padded along the hidden (e.g. Qwen3.8-Flash-Next: 640 -> 768, so
+    // 256-weight block types fit); pad the hidden with zeros to their width (all down groups of a layer share it)
+    // (per group: groups may differ, e.g. 640-wide IQ4_NL next to 768-wide i-quants; the one-call multi-group CPU path
+    // needs one width)
+    auto pad_to = [&](ggml_tensor * h, int64_t wd) {
+        return wd > h->ne[0] ? ggml_pad(ctx0, h, (int) (wd - h->ne[0]), 0, 0, 0) : h;
+    };
+    auto pad_hidden = [&](ggml_tensor * h) { return pad_to(h, groups->down[0]->ne[0]); };
+    auto same_down_width = [&]() {
+        for (const ggml_tensor * d : groups->down) {
+            if (d->ne[0] != groups->down[0]->ne[0]) {
+                return false;
+            }
+        }
+        return true;
+    };
+
     if (weight_before_ffn) {
         // repeat cur to [n_embd, n_expert_used, n_tokens]
         ggml_tensor * repeated = ggml_repeat_4d(ctx0, cur, n_embd, n_expert_used, n_tokens, 1);
@@ -2316,6 +2361,58 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_tensor * up = nullptr;
     ggml_tensor * experts = nullptr;
 
+    if (grouped_gu && groups->paired) {
+        // paired groups, each runs its whole FFN; the gate + up + GLU triple of a group shares one id
+        // tensor and is fused by CUDA's mul_mat_vec_q; skipped slots are zero in every group's down output
+        GGML_ASSERT(type_op == LLM_FFN_SILU);
+        // groups in plain host buffers at small batches (decode, drafts): one mul_mat_id per matrix
+        // over every group (the CPU backend maps the global ids through the tables; CUDA refuses the form, and batches
+        // of >= 32 keep the per-group path so the scheduler can still offload them). LLAMA_MOE_GROUPS_MULTI=0: off
+        const size_t n_grp = groups->gate.size();
+        auto plain_host = [](const ggml_tensor * t) {
+            if (t->buffer == nullptr || !ggml_backend_buffer_is_host(t->buffer)) {
+                return false;
+            }
+            const std::string name = ggml_backend_buft_name(ggml_backend_buffer_get_type(t->buffer));
+            return name == "CPU" || (name.size() > 5 && name.compare(name.size() - 5, 5, "_Host") == 0);
+        };
+        static const bool multi_env = [] { const char * e = getenv("LLAMA_MOE_GROUPS_MULTI"); return !e || atoi(e) != 0; }();
+        bool multi = multi_env && n_grp > 1 && 3 + 2 * n_grp - 1 <= GGML_MAX_SRC && n_tokens < 32 && same_down_width();
+        for (size_t g = 0; multi && g < n_grp; ++g) {
+            multi = plain_host(groups->gate[g]) && plain_host(groups->up[g]) && plain_host(groups->down[g]) &&
+                    plain_host(groups->gu_lut[g]);
+        }
+        auto mm_multi = [&](const std::vector<ggml_tensor *> & w, ggml_tensor * x) {
+            ggml_tensor * y = ggml_mul_mat_id(ctx0, w[0], x, selected_experts);
+            y->op_params[1] = (int32_t) n_grp;
+            for (size_t g = 0; g < n_grp; ++g) {
+                y->src[3 + g] = groups->gu_lut[g];
+            }
+            for (size_t g = 1; g < n_grp; ++g) {
+                y->src[3 + n_grp + g - 1] = w[g];
+            }
+            return y;
+        };
+        if (multi) {
+            ggml_tensor * gate_m = mm_multi(groups->gate, cur);
+            ggml_tensor * up_m   = mm_multi(groups->up, cur);
+            cb(gate_m, "ffn_moe_gate", il);
+            cb(up_m, "ffn_moe_up", il);
+            experts = mm_multi(groups->down, pad_hidden(ggml_swiglu_split(ctx0, gate_m, up_m)));
+        }
+        for (size_t g = 0; !multi && g < groups->gate.size(); ++g) {
+            ggml_tensor * ids_g = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, groups->gu_lut[g], ids_flat), n_expert_used, n_tokens);
+            cb(ids_g, "ffn_moe_grp_ids", il);
+            ggml_tensor * gate_g = ggml_mul_mat_id(ctx0, groups->gate[g], cur, ids_g);
+            ggml_tensor * up_g   = ggml_mul_mat_id(ctx0, groups->up[g],   cur, ids_g);
+            gate_g->op_params[0] = 1;
+            up_g->op_params[0]   = 1;
+            ggml_tensor * h_g = pad_to(ggml_swiglu_split(ctx0, gate_g, up_g), groups->down[g]->ne[0]); // [n_ff (padded), n_expert_used, n_tokens]
+            ggml_tensor * d_g = ggml_mul_mat_id(ctx0, groups->down[g], h_g, ids_g);
+            d_g->op_params[0] = 1;
+            experts = experts == nullptr ? d_g : ggml_add(ctx0, experts, d_g);
+        }
+    } else {
     if (gate_up_exps) {
         // merged gate_up path: one mul_mat_id, then split into gate and up views
         ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, selected_experts, up_exps_s, slots); // [n_ff*2, n_expert_used, n_tokens]
@@ -2335,6 +2432,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(cur, "ffn_moe_gate", il);
         up  = ggml_view_3d(ctx0, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], n_ff * gate_up->nb[0]);
         cb(up, "ffn_moe_up", il);
+    } else if (grouped_gu) {
+        // per-expert type groups
+        up = grouped_mm_id(groups->up, groups->gu_lut, cur); // [n_ff, n_expert_used, n_tokens]
+        cb(up, "ffn_moe_up", il);
+        cur = grouped_mm_id(groups->gate, groups->gu_lut, cur);
+        cb(cur, "ffn_moe_gate", il);
     } else {
         // separate gate and up path
         up = build_lora_mm_id(up_exps, cur, selected_experts, up_exps_s, slots); // [n_ff, n_expert_used, n_tokens]
@@ -2366,7 +2469,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         }
     }
 
-    const bool has_gate = gate_exps || gate_up_exps;
+    const bool has_gate = gate_exps || gate_up_exps || grouped_gu;
 
     switch (type_op) {
         case LLM_FFN_SILU:
@@ -2451,7 +2554,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             GGML_ABORT("fatal error");
     }
 
-    experts = build_lora_mm_id(down_exps, cur, selected_experts, down_exps_s, slots); // [n_embd, n_expert_used, n_tokens]
+    experts = grouped_dn ? grouped_mm_id(groups->down, groups->down_lut, cur) // pads per group
+                         : build_lora_mm_id(down_exps, cur, selected_experts, down_exps_s, slots); // [n_embd, n_expert_used, n_tokens]
+    }
     if (arch == LLM_ARCH_MISTRAL4 || arch == LLM_ARCH_MELLUM) {
         // src1 can exceed F16 range
         ggml_prec_set_src(experts, GGML_PREC_F32, 1);
