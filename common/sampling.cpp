@@ -170,6 +170,9 @@ struct common_sampler {
     }
 
     mutable int64_t t_total_us = 0;
+
+    // greedy, and nothing in front of the final pick can change the most likely token: sample by scanning the logits
+    bool greedy_argmax = false;
 };
 
 std::string common_params_sampling::print() const {
@@ -327,6 +330,7 @@ struct common_sampler * common_sampler_init(
     }
 
     // logit bias: user biases + model suppress tokens (-INFINITY)
+    bool has_logit_bias = false;
     {
         std::vector<llama_logit_bias> merged = params.logit_bias;
 
@@ -338,6 +342,7 @@ struct common_sampler * common_sampler_init(
 
         if (!merged.empty()) {
             samplers.push_back(llama_sampler_init_logit_bias(llama_vocab_n_tokens(vocab), merged.size(), merged.data()));
+            has_logit_bias = true;
         }
     }
 
@@ -443,6 +448,22 @@ struct common_sampler * common_sampler_init(
         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
     };
 
+    // with temp <= 0 the chain ends in a greedy pick; top-k, top-p, min-p and top-n-sigma always keep the most likely
+    // token, so only these can make the result differ from the argmax of the raw logits (the reasoning budget is
+    // checked per sample: it only changes the logits while it forces the end of the reasoning)
+    const auto has_sampler = [&](common_sampler_type type) {
+        return std::find(params.samplers.begin(), params.samplers.end(), type) != params.samplers.end();
+    };
+    result->greedy_argmax =
+        params.temp <= 0.0f && params.dynatemp_range <= 0.0f && params.mirostat == 0 &&
+        grmr == nullptr && !has_logit_bias && !params.backend_sampling && params.n_probs == 0 &&
+        (!has_sampler(COMMON_SAMPLER_TYPE_PENALTIES) ||
+            (params.penalty_repeat == 1.0f && params.penalty_freq == 0.0f && params.penalty_present == 0.0f)) &&
+        (!has_sampler(COMMON_SAMPLER_TYPE_DRY)       || params.dry_multiplier <= 0.0f) &&
+        (!has_sampler(COMMON_SAMPLER_TYPE_XTC)       || params.xtc_probability <= 0.0f) &&
+        (!has_sampler(COMMON_SAMPLER_TYPE_TYPICAL_P) || params.typ_p >= 1.0f) &&
+        !has_sampler(COMMON_SAMPLER_TYPE_INFILL) && !has_sampler(COMMON_SAMPLER_TYPE_ADAPTIVE_P);
+
     return result;
 }
 
@@ -516,16 +537,19 @@ void common_sampler_reset(struct common_sampler * gsmpl) {
 }
 
 struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
-    return new common_sampler {
+    // cur / cur_p are scratch space rebuilt by set_logits before every use: no need to copy n_vocab entries
+    auto * result = new common_sampler {
         /* .params  = */ gsmpl->params,
         /* .grmr    = */ llama_sampler_clone(gsmpl->grmr),
         /* .rbudget = */ llama_sampler_clone(gsmpl->rbudget),
         /* .chain   = */ llama_sampler_clone(gsmpl->chain),
         /* .prev    = */ gsmpl->prev,
-        /* .cur     = */ gsmpl->cur,
-        /* .cur_p   = */ gsmpl->cur_p,
+        /* .cur     = */ {},
+        /* .cur_p   = */ {},
         /* .rng     = */ gsmpl->rng,
     };
+    result->greedy_argmax = gsmpl->greedy_argmax;
+    return result;
 }
 
 void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
@@ -615,6 +639,22 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & rbudget = gsmpl->rbudget;
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
+
+    // plain greedy: the argmax of the logits, without building and processing the n_vocab candidate array
+    if (gsmpl->greedy_argmax && (!rbudget || common_reasoning_budget_get_state(rbudget) != REASONING_BUDGET_FORCING)) {
+        const float * logits = llama_get_logits_ith(ctx, idx);
+        GGML_ASSERT(logits != nullptr);
+
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+
+        id = (llama_token) (std::max_element(logits, logits + n_vocab) - logits);
+
+        gsmpl->cur.resize(1);
+        gsmpl->cur[0] = llama_token_data{ id, logits[id], 1.0f };
+        cur_p = { gsmpl->cur.data(), 1, 0, true };
+
+        return id;
+    }
 
     gsmpl->set_logits(ctx, idx);
 
