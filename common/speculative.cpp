@@ -556,6 +556,11 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
         const llama_model * model_dft = llama_get_model(ctx_dft);
         const llama_model * model_tgt = llama_get_model(ctx_tgt);
 
+        // drafted token ids are fed to the target, so the vocabs must match (e.g. not a pruned target vocab)
+        if (!common_speculative_are_compatible(model_tgt, model_dft)) {
+            throw std::runtime_error("EAGLE3 draft model vocab does not match the target model vocab");
+        }
+
         target_layer_ids   = llama_model_target_layer_ids  (model_dft);
         target_layer_ids_n = llama_model_target_layer_ids_n(model_dft);
         if (target_layer_ids_n != 3) {
