@@ -11902,6 +11902,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             true, 16, 8, b, false, true, false));
     }
 
+    // decode with a quantized KV cache: mixed K/V types, GQA 4/8/16, one or two tokens, short and long caches, sinks
+    for (int kv : { 512, 4096, 32768, }) {
+        for (int nr : { 4, 8, 16, }) {
+            for (int nb : { 1, 2, }) {
+                for (bool sinks : { false, true }) {
+                    for (auto kv_types : std::vector<std::pair<ggml_type, ggml_type>>{
+                            {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}, {GGML_TYPE_Q8_0, GGML_TYPE_Q8_0}, {GGML_TYPE_Q4_0, GGML_TYPE_Q4_0}}) {
+                        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {nr, 1}, kv, nb, true, sinks, 0, 0,
+                            GGML_PREC_F32, kv_types.first, kv_types.second));
+                    }
+                }
+            }
+        }
+    }
+
     // Fused row-pair coverage: minimum rows, an even pair, and an odd tail.
     // TODO: the max_nmse_err() for these cases is not estimated correctly causing sporadic false failures.
     //for (ggml_glu_op glu_op : { GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU }) {
