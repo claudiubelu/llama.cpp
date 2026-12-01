@@ -28,6 +28,23 @@ static __device__ __forceinline__ int get_int_b4(const void * x, const int & i32
     return ((const int *) x)[i32]; // assume at least 4 byte alignment
 }
 
+// n consecutive ints from 2 byte aligned data with n + 1 aligned 32 bit loads (instead of 2*n 16 bit loads)
+// last_word_in_bounds: whether the aligned word after the data may be read when the data is 4 byte aligned
+template <int n, bool last_word_in_bounds = true>
+static __device__ __forceinline__ void get_ints_b2(const void * x, const int & i32, int * __restrict__ dst) {
+    const uintptr_t addr  = (uintptr_t) x + 4*i32;
+    const int *     x32   = (const int *) (addr & ~(uintptr_t) 3);
+    const int       shift = 8 * (addr & 2);
+
+    int w0 = x32[0];
+#pragma unroll
+    for (int k = 0; k < n; ++k) {
+        const int w1 = x32[k + 1 - (!last_word_in_bounds && k == n - 1 && shift == 0)];
+        dst[k] = (int) ((((uint64_t) (uint32_t) w1 << 32) | (uint32_t) w0) >> shift);
+        w0 = w1;
+    }
+}
+
 // q4 contains 8 indices with 4 bit each.
 // This function selects those bytes from table that are at those indices and returns them as int2.
 // The first int contains the bytes with even indices in q4, the second int contains the bytes with odd indices in q4.
@@ -443,37 +460,43 @@ static __device__ __forceinline__ float vec_dot_q2_K_q8_1_impl_mmq(
     return sumf + d8*sumf_d8;
 }
 
-#define VDR_Q3_K_Q8_1_MMVQ 1
+#define VDR_Q3_K_Q8_1_MMVQ 2
 #define VDR_Q3_K_Q8_1_MMQ  2
 
 // contiguous v/x values
 static __device__ __forceinline__ float vec_dot_q3_K_q8_1_impl_mmvq(
-    const int & vl, const int & vh, const int * __restrict__ u, const uint8_t * __restrict__ scales,
+    const int * __restrict__ vl, const int * __restrict__ vh, const int * __restrict__ u, const int * __restrict__ scales,
     const int & scale_offset, const float & d3, const float * __restrict__ d8) {
+
+    // the 6-bit scales scale_offset + 2*i (i = 0..QR3_K-1) share their parity and the shifts of their low/high bits:
+    // gather them from the 12 scale bytes (3 ints) into one int, one byte per scale
+    const int odd   = scale_offset % 2;
+    const int shift = 4 * (scale_offset / (QK_K/32));
+
+    const int sc_low = (__byte_perm(scales[0], scales[1], odd ? 0x7531 : 0x6420) >> shift) & 0x0F0F0F0F;
+
+    const int sc_high_src = __byte_perm(scales[2], 0, odd ? 0x3131 : 0x2020);
+    const int sc_high     = __byte_perm(sc_high_src >> shift, sc_high_src >> (shift + 2), 0x7610) & 0x03030303;
+
+    const int sc = sc_low | (sc_high << 4);
 
     float sumf = 0.0f;
 
 #pragma unroll
     for (int i = 0; i < QR3_K; ++i) {
-        const int isc = scale_offset + 2*i;
+        int sumi = 0;
 
-        const int isc_low = isc % (QK_K/32);
-        const int sc_shift_low = 4 * (isc / (QK_K/32));
-        const int sc_low  = (scales[isc_low] >> sc_shift_low) & 0xF;
+#pragma unroll
+        for (int j = 0; j < VDR_Q3_K_Q8_1_MMVQ; ++j) {
+            const int vil = (vl[j] >> (2*i)) & 0x03030303;
 
-        const int isc_high = isc % (QK_K/64);
-        const int sc_shift_high = 2 * (isc / (QK_K/64));
-        const int sc_high = ((scales[(QK_K/32) + isc_high] >> sc_shift_high) & 3) << 4;
+            // 0xFC (-4 as int8) where the high bit is not set (vh is inverted); vil < 4, so vil | 0xFC == vil - 4
+            const int vih = ((vh[j] >> i) & 0x01010101) * 0xFC;
 
-        const int sc = (sc_low | sc_high) - 32;
+            sumi = ggml_cuda_dp4a(vil | vih, u[VDR_Q3_K_Q8_1_MMVQ*i + j], sumi); // SIMD dot product
+        }
 
-        const int vil = (vl >> (2*i)) & 0x03030303;
-
-        const int vih = ((vh >> i) << 2) & 0x04040404;
-
-        const int vi = __vsub4(vil, vih);
-
-        sumf += d8[i] * (ggml_cuda_dp4a(vi, u[i], 0) * sc); // SIMD dot product
+        sumf += d8[i] * (sumi * (((sc >> (8*i)) & 0xFF) - 32));
     }
 
     return d3 * sumf;
@@ -898,21 +921,35 @@ static __device__ __forceinline__ float vec_dot_q3_K_q8_1(
 
     const float d = bq3_K->d;
 
-    const int vl = get_int_b2(bq3_K->qs, iqs);
+    // iqs and iqs + 1 share the 16-value scale groups and the q8_1 blocks
+    int vl[VDR_Q3_K_Q8_1_MMVQ];
+    int vh[VDR_Q3_K_Q8_1_MMVQ];
+    int scales[3];
 
-    // invert the mask with ~ so that a 0/1 results in 4/0 being subtracted
-    const int vh = ~get_int_b2(bq3_K->hmask, iqs % (QI3_K/2)) >> bq8_offset;
+    // blocks are 110 bytes: 2 byte aligned; the word after the scales would be past the end of the block
+    get_ints_b2<VDR_Q3_K_Q8_1_MMVQ>(bq3_K->qs, iqs, vl);
+    get_ints_b2<VDR_Q3_K_Q8_1_MMVQ>(bq3_K->hmask, iqs % (QI3_K/2), vh);
+    get_ints_b2<3, false>(bq3_K->scales, 0, scales);
 
-    int    u[QR3_K];
+#pragma unroll
+    for (int j = 0; j < VDR_Q3_K_Q8_1_MMVQ; ++j) {
+        // invert the mask with ~ so that a 0/1 results in 4/0 being subtracted
+        vh[j] = ~vh[j] >> bq8_offset;
+    }
+
+    int    u[VDR_Q3_K_Q8_1_MMVQ*QR3_K];
     float d8[QR3_K];
 
 #pragma unroll
     for (int i = 0; i < QR3_K; ++i) {
-        u[i]  = get_int_b4(bq8_1[bq8_offset + i].qs, iqs % QI8_1);
+#pragma unroll
+        for (int j = 0; j < VDR_Q3_K_Q8_1_MMVQ; ++j) {
+            u[VDR_Q3_K_Q8_1_MMVQ*i + j] = get_int_b4(bq8_1[bq8_offset + i].qs, iqs % QI8_1 + j);
+        }
         d8[i] = __low2float(bq8_1[bq8_offset + i].ds);
     }
 
-    return vec_dot_q3_K_q8_1_impl_mmvq(vl, vh, u, bq3_K->scales, scale_offset, d, d8);
+    return vec_dot_q3_K_q8_1_impl_mmvq(vl, vh, u, scales, scale_offset, d, d8);
 }
 
 static __device__ __forceinline__ float vec_dot_q4_K_q8_1(
